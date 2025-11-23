@@ -1,8 +1,8 @@
 /**
  * @name AutoReconnect
  * @author You
- * @description Automatically reconnects you to the last voice channel after a disconnect. Includes a toggle button in the user area, an option to ignore manual disconnects, and a configurable delay.
- * @version 2.1.0
+ * @description Automatically reconnects you to the last voice channel after a disconnect and returns you to your previous channel if someone moves you. Includes a toggle button in the user area, an option to ignore manual disconnects, and a configurable delay.
+ * @version 3.0.0
  */
 
 // Set this to false to disable all debug logs
@@ -13,25 +13,34 @@ module.exports = (() => {
         info: {
             name: "AutoReconnect",
             authors: [{ name: "You" }],
-            version: "2.1.0",
-            description: "Automatically reconnects to your last voice channel after a disconnect. Lets you ignore manual disconnects and configure the reconnect delay.",
+            version: "3.0.0",
+            description: "Automatically reconnects to your last voice channel after a disconnect and returns you to your previous channel if someone else moves you.",
         }
     };
 
     const defaultSettings = {
         autoReconnectEnabled: true,      // master switch (ON by default)
         ignoreManualDisconnects: true,   // if true, do not reconnect on manual disconnect
-        delayMs: 200                     // delay before reconnect in ms
+        delayMs: 200                     // delay before reconnect / move-back in ms
     };
 
     return class AutoReconnect {
         constructor() {
             this.settings = Object.assign({}, defaultSettings);
+
+            // old logic
             this.lastVoiceChannelId = null;
             this.lastGuildId = null;
 
+            // new tracking for move detection
+            this._lastVoiceState = null;     // previous voice state snapshot
+            this.returningToChannel = null;  // { channelId, guildId } when plugin is moving you back
+
             this.patched = false;
             this.manualDisconnect = false;
+            this.manualMove = false;         // true shortly after you click another voice channel yourself
+            this.internalSelect = false;     // true while plugin calls selectVoiceChannel
+
             this.debug = DEBUG;
 
             this.buttonObserver = null;
@@ -224,6 +233,29 @@ module.exports = (() => {
                 }, 3000);
             });
 
+            // Mark manual moves (user clicking another voice channel)
+            BdApi.Patcher.before(config.info.name, voiceActions, "selectVoiceChannel", (_, args) => {
+                if (this.internalSelect) {
+                    // Plugin-initiated move; do not treat as manual
+                    this.debugLog("selectVoiceChannel called internally by plugin; not marking manual move");
+                    return;
+                }
+
+                let targetChannelId = null;
+                if (typeof args[0] === "string") {
+                    targetChannelId = args[0];
+                } else if (args[0] && typeof args[0] === "object") {
+                    targetChannelId = args[0].channelId;
+                }
+
+                this.debugLog("Manual channel select detected. Target channel:", targetChannelId);
+                this.manualMove = true;
+                setTimeout(() => {
+                    this.debugLog("Manual move window expired; clearing manualMove flag");
+                    this.manualMove = false;
+                }, 3000);
+            });
+
             // Subscribe to voice updates
             const Dispatcher = BdApi.Webpack.getModule(m => m.dispatch && m.subscribe);
             if (!Dispatcher) {
@@ -235,7 +267,7 @@ module.exports = (() => {
                 if (!payload || !payload.type) return;
                 if (payload.type === "VOICE_STATE_UPDATES") {
                     try {
-                        this.debugLog("Received VOICE_STATE_UPDATES event; evaluating reconnect conditions");
+                        this.debugLog("Received VOICE_STATE_UPDATES event; evaluating reconnect/move-back conditions");
                         this.handleVoiceUpdate();
                     } catch (e) {
                         this.debugError("Error while handling VOICE_STATE_UPDATES:", e);
@@ -269,6 +301,7 @@ module.exports = (() => {
             this.debugLog("All patches for AutoReconnect cleared");
         }
 
+        // Core: figure out if we joined / moved / disconnected
         handleVoiceUpdate() {
             if (!this.voiceStateStore) {
                 this.debugLog("Cannot evaluate reconnect: voiceStateStore is unavailable");
@@ -281,12 +314,10 @@ module.exports = (() => {
                 return;
             }
 
-            // Some Discord builds require guildId; most have a convenience method.
-            let currentState;
+            let currentState = null;
             try {
                 currentState = this.voiceStateStore.getVoiceStateForUser(userId);
             } catch {
-                // Fallback: some implementations store states in a map
                 try {
                     const allStates = this.voiceStateStore.getVoiceStates();
                     currentState = allStates?.[userId];
@@ -295,25 +326,50 @@ module.exports = (() => {
                 }
             }
 
-            this.debugLog("Current voice state for user from store:", currentState);
+            const prevState = this._lastVoiceState;
+            this._lastVoiceState = currentState ? { ...currentState } : null;
 
-            // If we are currently in a voice channel, just remember where we are
-            if (currentState && currentState.channelId) {
-                this.debugLog(
-                    "User is currently connected to a voice channel; remembering this channel",
-                    "channelId:", currentState.channelId,
-                    "guildId:", currentState.guildId
-                );
-                this.lastVoiceChannelId = currentState.channelId;
-                this.lastGuildId = currentState.guildId;
+            this.debugLog("Prev voice state:", prevState, "Current voice state:", currentState);
+
+            const prevChannelId = prevState?.channelId ?? null;
+            const prevGuildId   = prevState?.guildId   ?? null;
+            const currChannelId = currentState?.channelId ?? null;
+            const currGuildId   = currentState?.guildId   ?? null;
+
+            // Nothing interesting changed
+            if (prevChannelId === currChannelId) {
                 return;
             }
 
-            // At this point, the store says we are NOT in a voice channel anymore.
-            this.debugLog(
-                "User is no longer connected to any voice channel. " +
-                "Evaluating whether we should attempt an auto-reconnect."
-            );
+            // Joined a channel from no channel
+            if (!prevChannelId && currChannelId) {
+                this.handleJoin(currChannelId, currGuildId);
+                return;
+            }
+
+            // Disconnected from a channel
+            if (prevChannelId && !currChannelId) {
+                this.handleDisconnect(prevChannelId, prevGuildId);
+                return;
+            }
+
+            // Moved from one channel to another
+            if (prevChannelId && currChannelId && prevChannelId !== currChannelId) {
+                this.handleMove(prevChannelId, prevGuildId, currChannelId, currGuildId);
+                return;
+            }
+        }
+
+        // User joined a voice channel
+        handleJoin(channelId, guildId) {
+            this.debugLog("Detected join to voice channel:", channelId, "guild:", guildId);
+            this.lastVoiceChannelId = channelId;
+            this.lastGuildId = guildId;
+        }
+
+        // User disconnected from voice
+        handleDisconnect(prevChannelId, prevGuildId) {
+            this.debugLog("Detected disconnect from voice channel:", prevChannelId, "guild:", prevGuildId);
 
             // Respect "ignore manual disconnects" if this looks like a manual leave.
             if (this.manualDisconnect && this.settings.ignoreManualDisconnects) {
@@ -326,28 +382,26 @@ module.exports = (() => {
                 return;
             }
 
-            // Check master switch
             if (!this.settings.autoReconnectEnabled) {
                 this.debugLog("Auto-reconnect is disabled in settings; skipping reconnect attempt");
                 return;
             }
 
-            // If we don't know where we were, we can't go back.
-            if (!this.lastVoiceChannelId) {
+            if (!prevChannelId) {
                 this.debugLog(
-                    "No last voice channel stored. " +
-                    "This can happen if the plugin started after you joined voice or the state was never captured. " +
-                    "Skipping reconnect attempt."
+                    "No previous channel known at disconnect; skipping reconnect attempt."
                 );
                 return;
             }
 
-            // Validate delay
+            this.lastVoiceChannelId = prevChannelId;
+            this.lastGuildId = prevGuildId;
+
             let delay = parseInt(this.settings.delayMs, 10);
             if (isNaN(delay) || delay < 0) delay = 0;
 
             this.debugLog(
-                `All conditions satisfied. Scheduling reconnect in ${delay}ms to channel`,
+                `Scheduling reconnect in ${delay}ms to channel`,
                 this.lastVoiceChannelId,
                 "guildId:",
                 this.lastGuildId
@@ -358,6 +412,59 @@ module.exports = (() => {
             }, delay);
         }
 
+        // User was moved from prevChannelId -> newChannelId
+        handleMove(prevChannelId, prevGuildId, newChannelId, newGuildId) {
+            this.debugLog(
+                "Detected move between voice channels. From:",
+                prevChannelId,
+                "To:",
+                newChannelId
+            );
+
+            // If this move is the result of our own "return to previous channel", don't react again
+            if (this.returningToChannel && newChannelId === this.returningToChannel.channelId) {
+                this.debugLog(
+                    "Move matches plugin-initiated returnToChannel; just updating state."
+                );
+                this.lastVoiceChannelId = newChannelId;
+                this.lastGuildId = newGuildId;
+                this.returningToChannel = null;
+                return;
+            }
+
+            // Manual move (user clicked another channel)
+            if (this.manualMove) {
+                this.debugLog(
+                    "Move is considered manual (user-initiated). " +
+                    "Updating lastVoiceChannelId and not reverting."
+                );
+                this.lastVoiceChannelId = newChannelId;
+                this.lastGuildId = newGuildId;
+                return;
+            }
+
+            // If master switch is off, do nothing
+            if (!this.settings.autoReconnectEnabled) {
+                this.debugLog("AutoReconnect disabled; not reverting move.");
+                this.lastVoiceChannelId = newChannelId;
+                this.lastGuildId = newGuildId;
+                return;
+            }
+
+            // At this point, it's a non-manual move => likely someone dragged you.
+            let delay = parseInt(this.settings.delayMs, 10);
+            if (isNaN(delay) || delay < 0) delay = 0;
+
+            this.debugLog(
+                `Non-manual move detected. Scheduling return to previous channel ${prevChannelId} in ${delay}ms`
+            );
+
+            setTimeout(() => {
+                this.returnToPreviousChannel(prevChannelId, prevGuildId);
+            }, delay);
+        }
+
+        // Reconnect after disconnect (old behaviour)
         performReconnect() {
             if (!this.voiceActions) {
                 this.debugLog("Reconnect aborted: voiceActions module is unavailable");
@@ -376,8 +483,8 @@ module.exports = (() => {
                 "guildId:", this.lastGuildId
             );
 
+            this.internalSelect = true;
             try {
-                // Try the classic signature first
                 try {
                     if (this.lastGuildId) {
                         this.voiceActions.selectVoiceChannel(this.lastVoiceChannelId, this.lastGuildId);
@@ -385,9 +492,8 @@ module.exports = (() => {
                         this.voiceActions.selectVoiceChannel(this.lastVoiceChannelId);
                     }
                 } catch (inner) {
-                    // Fallback: some versions expect an options object
                     this.debugLog(
-                        "First selectVoiceChannel call failed; retrying with options object:",
+                        "First selectVoiceChannel call failed during reconnect; retrying with options object:",
                         inner
                     );
                     const options = this.lastGuildId ? { guildId: this.lastGuildId } : {};
@@ -400,6 +506,58 @@ module.exports = (() => {
                 this.debugLog("Reconnect call completed for channel:", this.lastVoiceChannelId);
             } catch (e) {
                 this.debugError("Reconnect attempt failed with error:", e);
+            } finally {
+                this.internalSelect = false;
+            }
+        }
+
+        // NEW: go back to the previous channel after someone moves you
+        returnToPreviousChannel(channelId, guildId) {
+            if (!this.voiceActions) {
+                this.debugLog("Return-to-previous aborted: voiceActions module is unavailable");
+                return;
+            }
+            if (!channelId) {
+                this.debugLog(
+                    "Return-to-previous aborted: no previous channelId supplied"
+                );
+                return;
+            }
+
+            this.debugLog(
+                "Attempting to return to previous channel using selectVoiceChannel.",
+                "channelId:", channelId,
+                "guildId:", guildId
+            );
+
+            this.returningToChannel = { channelId, guildId: guildId || null };
+
+            this.internalSelect = true;
+            try {
+                try {
+                    if (guildId) {
+                        this.voiceActions.selectVoiceChannel(channelId, guildId);
+                    } else {
+                        this.voiceActions.selectVoiceChannel(channelId);
+                    }
+                } catch (inner) {
+                    this.debugLog(
+                        "First selectVoiceChannel call failed during returnToPreviousChannel; retrying with options object:",
+                        inner
+                    );
+                    const options = guildId ? { guildId } : {};
+                    this.voiceActions.selectVoiceChannel({
+                        channelId: channelId,
+                        ...options
+                    });
+                }
+
+                this.debugLog("Return-to-previous call completed for channel:", channelId);
+            } catch (e) {
+                this.debugError("Return-to-previous attempt failed with error:", e);
+                this.returningToChannel = null;
+            } finally {
+                this.internalSelect = false;
             }
         }
 
@@ -440,7 +598,7 @@ module.exports = (() => {
             panel.appendChild(title);
 
             const description = document.createElement("div");
-            description.textContent = "Control how AutoReconnect behaves when you disconnect from voice channels.";
+            description.textContent = "Control how AutoReconnect behaves when you disconnect from or get moved between voice channels.";
             description.style.fontSize = "12px";
             description.style.color = "var(--text-muted)";
             description.style.marginBottom = "8px";
@@ -469,7 +627,7 @@ module.exports = (() => {
 
             // Master enable
             const masterRow = makeCheckboxRow(
-                "Enable automatic reconnection",
+                "Enable automatic reconnection / move-back",
                 this.settings.autoReconnectEnabled,
                 (value) => {
                     this.settings.autoReconnectEnabled = value;
@@ -497,7 +655,7 @@ module.exports = (() => {
             delayRow.style.gap = "8px";
 
             const delayLabel = document.createElement("span");
-            delayLabel.textContent = "Reconnect delay (milliseconds):";
+            delayLabel.textContent = "Delay (ms) before reconnect / move-back:";
             delayLabel.style.fontSize = "14px";
             delayLabel.style.color = "var(--header-primary)";
 
